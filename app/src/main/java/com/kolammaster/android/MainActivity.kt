@@ -99,6 +99,7 @@ private const val ONBOARDING_PERMISSION_PENDING_STATE_KEY =
 private const val LAST_ACTIVITY_MIN_INTERVAL_MILLIS = 60_000L
 
 private sealed interface AppScreen {
+    data object StartupLoading : AppScreen
     data object ChooseLanguage : AppScreen
     data object SignInInvitation : AppScreen
     data object DownloadingAssets : AppScreen
@@ -128,6 +129,54 @@ private sealed interface AppScreen {
         val temporaryImageUris: Set<Uri>
     ) : AppScreen
     data class Failed(val message: String) : AppScreen
+}
+
+internal enum class StartupDestination {
+    ChooseLanguage,
+    SignInInvitation,
+    DownloadingAssets,
+    Opening,
+    StartupRecovery
+}
+
+internal data class StartupPersistenceState(
+    val savedLanguage: String?,
+    val initialAssetSetupComplete: Boolean,
+    val initialAuthComplete: Boolean,
+    val hasAccount: Boolean,
+    val isGuestAccount: Boolean,
+    val authResolutionFailed: Boolean = false,
+    val notificationPermissionPending: Boolean = false
+)
+
+internal fun resolveStartupDestination(state: StartupPersistenceState): StartupDestination {
+    if (state.authResolutionFailed) {
+        return StartupDestination.StartupRecovery
+    }
+
+    if (!state.hasAccount && state.initialAuthComplete) {
+        return StartupDestination.StartupRecovery
+    }
+
+    if (state.savedLanguage == null) return StartupDestination.ChooseLanguage
+
+    if (state.notificationPermissionPending) {
+        return StartupDestination.SignInInvitation
+    }
+
+    if (state.initialAssetSetupComplete) {
+        return if (state.hasAccount) {
+            StartupDestination.Opening
+        } else {
+            StartupDestination.SignInInvitation
+        }
+    }
+
+    if (state.hasAccount) {
+        return StartupDestination.DownloadingAssets
+    }
+
+    return StartupDestination.SignInInvitation
 }
 
 internal data class ContactSupportNotification(
@@ -173,6 +222,11 @@ internal class OnboardingPermissionFlow(
 
 class MainActivity : ComponentActivity() {
     private val catalogueRefreshMutex = Mutex()
+    private var startupAuthRetryJob: Job? = null
+
+    private var startupSavedLanguage: String? = null
+    private var startupRestoredScreenKey: String? = null
+
     private var screenState by mutableStateOf<AppScreen>(AppScreen.ChooseLanguage)
     private var activeLanguage by mutableStateOf(DEFAULT_LANGUAGE_IDENTIFIER)
     private var catalogueState by mutableStateOf(LessonCatalogueUiState())
@@ -199,6 +253,10 @@ class MainActivity : ComponentActivity() {
     private val notificationPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) {
             if (onboardingPermissionFlow.onPermissionRequestFinished()) {
+                getSharedPreferences(PREFERENCES_NAME, MODE_PRIVATE)
+                    .edit()
+                    .putBoolean(ONBOARDING_PERMISSION_PENDING_STATE_KEY, false)
+                    .commit()
                 clearAuthProcessing()
                 startInitialAssetSetup()
             }
@@ -283,8 +341,13 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         resetInactivityTimer()
+        val pendingPermissionFromState =
+            savedInstanceState?.getBoolean(ONBOARDING_PERMISSION_PENDING_STATE_KEY)
+        val pendingPermissionFromPreferences =
+            getSharedPreferences(PREFERENCES_NAME, MODE_PRIVATE)
+                .getBoolean(ONBOARDING_PERMISSION_PENDING_STATE_KEY, false)
         onboardingPermissionFlow = OnboardingPermissionFlow(
-            savedInstanceState?.getBoolean(ONBOARDING_PERMISSION_PENDING_STATE_KEY) == true
+            pendingPermissionFromState == true || pendingPermissionFromPreferences
         )
         pendingContactSupportNotification = intent.toContactSupportNotification()
         pendingAnnouncementNotification = intent.toAnnouncementNotification()
@@ -312,29 +375,26 @@ class MainActivity : ComponentActivity() {
             }
             legacy
         }
+
+        // Keep the two language persistence mechanisms consistent.  This also
+        // migrates AppCompat locales back to the legacy preference and vice versa.
+        if (savedLanguage != null) {
+            check(
+                getSharedPreferences(PREFERENCES_NAME, MODE_PRIVATE)
+                    .edit()
+                    .putString(LANGUAGE_KEY, savedLanguage)
+                    .commit()
+            ) { "Could not restore the selected language." }
+        }
+
+        startupSavedLanguage = savedLanguage
+        startupRestoredScreenKey = restoredScreenKey
         activeLanguage = savedLanguage ?: DEFAULT_LANGUAGE_IDENTIFIER
         lessonUnlockRepository = LessonUnlockRepository(this)
-        screenState = when {
-            onboardingPermissionFlow.isWaitingForPermissionResult -> AppScreen.SignInInvitation
-            restoredScreenKey == "ChooseLanguage" -> AppScreen.ChooseLanguage
-            restoredScreenKey == "SignInInvitation" -> AppScreen.SignInInvitation
-            restoredScreenKey == "DownloadingAssets" -> AppScreen.DownloadingAssets
-            restoredScreenKey == "Opening" -> AppScreen.Opening
-            restoredScreenKey == "Landing" -> AppScreen.Landing
-            restoredScreenKey == "Browse" -> AppScreen.Browse
-            restoredScreenKey == "MyKolams" -> AppScreen.MyKolams
-            restoredScreenKey == "Profile" -> AppScreen.Profile
-            restoredScreenKey == "Language" -> AppScreen.Language
-            restoredScreenKey == "ContactUs" -> AppScreen.ContactUs
-            restoredScreenKey == "Announcements" -> AppScreen.Announcements
-            restoredScreenKey == "Community" -> AppScreen.Community
-            restoredScreenKey == "History" -> AppScreen.History
-            restoredScreenKey != null -> AppScreen.Landing
-            savedLanguage == null -> AppScreen.ChooseLanguage
-            isInitialAssetSetupComplete() -> AppScreen.Opening
-            isInitialAssetAuthComplete(defaultValue = true) -> AppScreen.DownloadingAssets
-            else -> AppScreen.SignInInvitation
-        }
+
+        // Do not render onboarding while Supabase is restoring a session.  No
+        // saved-instance onboarding key is allowed to override durable state.
+        screenState = AppScreen.StartupLoading
         googleSignInClient = GoogleSignIn.getClient(
             this,
             GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
@@ -345,19 +405,25 @@ class MainActivity : ComponentActivity() {
 
         lifecycleScope.launch {
             try {
-                if (savedLanguage != null || pendingAnnouncementNotification != null) {
-                    SupabaseGuestAuth.getOrCreateGuestUserId()
-                }
-                accountState = SupabaseGuestAuth.currentAccount()
-                accountState?.let {
+                val account = SupabaseGuestAuth.currentAccount()
+                accountState = account
+                account?.let {
                     restoreLessonUnlocks(it)
                     registerFcmToken(it)
                 }
-                accountState?.let(::registerFcmToken)
+                resolveReturningUserStartup(savedLanguage, restoredScreenKey, account)
             } catch (exception: CancellationException) {
                 throw exception
             } catch (exception: Exception) {
-                showAuthError(exception)
+                Log.e("StartupAuth", "Could not restore the Supabase session.", exception)
+                accountState = null
+                resolveReturningUserStartup(
+                    savedLanguage = savedLanguage,
+                    restoredScreenKey = restoredScreenKey,
+                    account = null,
+                    authResolutionFailed = true
+                )
+                scheduleStartupAuthRetry(savedLanguage, restoredScreenKey)
             }
         }
 
@@ -446,11 +512,7 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        if (screenState == AppScreen.DownloadingAssets) {
-            startInitialAssetSetup()
-        } else if (isInitialAssetSetupComplete()) {
-            refreshLessonCatalogue()
-        }
+        // StartupLoading is rendered before the final route is known.
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -488,6 +550,9 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         resetInactivityTimer()
+        if (screenState == AppScreen.StartupLoading) {
+            scheduleStartupAuthRetry(startupSavedLanguage, startupRestoredScreenKey)
+        }
         recordCurrentUserActivity()
         AnnouncementRepository.requestRefresh(this)
         refreshLauncherBadgeFromCache()
@@ -759,26 +824,33 @@ class MainActivity : ComponentActivity() {
                 checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
                 PackageManager.PERMISSION_GRANTED
         val shouldRequest = shouldRequestNotificationPermission(
-                sdkInt = Build.VERSION.SDK_INT,
-                permissionGranted = permissionGranted,
-                permissionPreviouslyRequested = preferences.getBoolean(
-                    NOTIFICATIONS_PERMISSION_REQUESTED_KEY,
-                    false
-                )
+            sdkInt = Build.VERSION.SDK_INT,
+            permissionGranted = permissionGranted,
+            permissionPreviouslyRequested = preferences.getBoolean(
+                NOTIFICATIONS_PERMISSION_REQUESTED_KEY,
+                false
             )
+        )
         if (onboardingPermissionFlow.completeSetup(shouldRequest)) {
+            preferences.edit()
+                .putBoolean(ONBOARDING_PERMISSION_PENDING_STATE_KEY, false)
+                .commit()
             startInitialAssetSetup()
             return false
         }
 
         preferences.edit()
             .putBoolean(NOTIFICATIONS_PERMISSION_REQUESTED_KEY, true)
+            .putBoolean(ONBOARDING_PERMISSION_PENDING_STATE_KEY, true)
             .commit()
         authLoadingMessage = null
         try {
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         } catch (exception: Exception) {
             onboardingPermissionFlow.onPermissionRequestFinished()
+            preferences.edit()
+                .putBoolean(ONBOARDING_PERMISSION_PENDING_STATE_KEY, false)
+                .commit()
             throw exception
         }
         return true
@@ -1178,6 +1250,101 @@ class MainActivity : ComponentActivity() {
     private fun isCurrentUnlockAccount(userId: String, generation: Int): Boolean =
         generation == unlockRestoreGeneration && accountState?.id == userId
 
+    private fun scheduleStartupAuthRetry(savedLanguage: String?, restoredScreenKey: String?) {
+        if (startupAuthRetryJob?.isActive == true) return
+        startupAuthRetryJob = lifecycleScope.launch {
+            for (attempt in 1..5) {
+                delay(attempt * 2_000L)
+                if (screenState != AppScreen.StartupLoading) return@launch
+                try {
+                    val account = SupabaseGuestAuth.currentAccount()
+                    accountState = account
+                    account?.let {
+                        restoreLessonUnlocks(it)
+                        registerFcmToken(it)
+                    }
+                    resolveReturningUserStartup(savedLanguage, restoredScreenKey, account)
+                    return@launch
+                } catch (exception: CancellationException) {
+                    throw exception
+                } catch (exception: Exception) {
+                    Log.w("StartupAuth", "Session restoration retry $attempt failed.", exception)
+                }
+            }
+        }
+    }
+
+    private fun resolveReturningUserStartup(
+        savedLanguage: String?,
+        restoredScreenKey: String?,
+        account: SupabaseAccount?,
+        authResolutionFailed: Boolean = false
+    ) {
+        val setupComplete = isInitialAssetSetupComplete()
+        val authComplete = isInitialAssetAuthComplete(defaultValue = false)
+
+        val destination = resolveStartupDestination(
+            StartupPersistenceState(
+                savedLanguage = savedLanguage,
+                initialAssetSetupComplete = setupComplete,
+                initialAuthComplete = authComplete,
+                hasAccount = account != null,
+                isGuestAccount = account?.isGuest == true,
+                authResolutionFailed = authResolutionFailed,
+                notificationPermissionPending =
+                    !authResolutionFailed && onboardingPermissionFlow.isWaitingForPermissionResult
+            )
+        )
+
+        if (account != null && !account.isGuest && !authComplete) {
+            try {
+                setInitialAssetAuthComplete(true)
+            } catch (exception: Exception) {
+                Log.e("StartupAuth", "Could not persist restored Google onboarding state.", exception)
+            }
+        }
+
+        if (destination == StartupDestination.StartupRecovery) {
+            screenState = AppScreen.StartupLoading
+            scheduleStartupAuthRetry(savedLanguage, restoredScreenKey)
+            return
+        }
+
+        if (destination == StartupDestination.ChooseLanguage) {
+            screenState = AppScreen.ChooseLanguage
+            return
+        }
+
+        if (destination == StartupDestination.SignInInvitation) {
+            screenState = AppScreen.SignInInvitation
+            return
+        }
+
+        if (destination == StartupDestination.DownloadingAssets) {
+            screenState = AppScreen.DownloadingAssets
+            startInitialAssetSetup()
+            return
+        }
+
+        val restoredScreen = restoredNonOnboardingScreen(restoredScreenKey)
+        screenState = restoredScreen ?: AppScreen.Opening
+        refreshLessonCatalogue()
+    }
+
+    private fun restoredNonOnboardingScreen(screenKey: String?): AppScreen? = when (screenKey) {
+        "Opening" -> AppScreen.Opening
+        "Landing" -> AppScreen.Landing
+        "Browse" -> AppScreen.Browse
+        "MyKolams" -> AppScreen.MyKolams
+        "Profile" -> AppScreen.Profile
+        "Language" -> AppScreen.Language
+        "ContactUs" -> AppScreen.ContactUs
+        "Announcements" -> AppScreen.Announcements
+        "Community" -> AppScreen.Community
+        "History" -> AppScreen.History
+        else -> null
+    }
+
     private fun refreshLessonCatalogue() {
         val repository = LessonCatalogueRepository(this)
         lifecycleScope.launch {
@@ -1283,12 +1450,13 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun saveLanguage(language: String) {
-        if (activeLanguage == language) return
         activeLanguage = language
-        getSharedPreferences(PREFERENCES_NAME, MODE_PRIVATE)
-            .edit()
-            .putString(LANGUAGE_KEY, language)
-            .apply()
+        check(
+            getSharedPreferences(PREFERENCES_NAME, MODE_PRIVATE)
+                .edit()
+                .putString(LANGUAGE_KEY, language)
+                .commit()
+        ) { "Could not save the selected language." }
         val tag = localeTagForLanguage(language)
         AppCompatDelegate.setApplicationLocales(LocaleListCompat.forLanguageTags(tag))
     }
@@ -2152,6 +2320,7 @@ private fun KolamMasterApp(
         containerColor = when (screen) {
             AppScreen.ChooseLanguage,
             AppScreen.SignInInvitation,
+            AppScreen.StartupLoading,
             AppScreen.DownloadingAssets,
             AppScreen.Opening,
             AppScreen.Landing,
@@ -2184,7 +2353,8 @@ private fun KolamMasterApp(
                         .fillMaxSize()
                         .graphicsLayer { alpha = rootAlpha.value }
                 ) {
-                if (screen != AppScreen.Landing &&
+                if (screen != AppScreen.StartupLoading &&
+                    screen != AppScreen.Landing &&
                     screen != AppScreen.Opening &&
                     screen != AppScreen.DownloadingAssets
                 ) {
@@ -2342,7 +2512,8 @@ private fun KolamMasterApp(
                     )
                 }
             }
-                if (screen != AppScreen.Landing &&
+                if (screen != AppScreen.StartupLoading &&
+                    screen != AppScreen.Landing &&
                     screen != AppScreen.Opening &&
                     screen != AppScreen.DownloadingAssets
                 ) {
@@ -2481,6 +2652,7 @@ private fun KolamMasterApp(
 
     BackHandler(enabled = publishPickerLesson == null &&
         drawerOpen &&
+        screen !is AppScreen.StartupLoading &&
         screen !is AppScreen.Landing &&
         screen !is AppScreen.ChooseLanguage &&
         screen !is AppScreen.Opening &&
@@ -2491,6 +2663,7 @@ private fun KolamMasterApp(
 
     BackHandler(enabled = publishPickerLesson == null &&
         !drawerOpen &&
+        screen !is AppScreen.StartupLoading &&
         screen !is AppScreen.Landing &&
         screen !is AppScreen.ChooseLanguage &&
         screen !is AppScreen.Opening &&
@@ -2606,6 +2779,7 @@ private fun AppScreenContent(
     onContactDetailRefreshHandled: () -> Unit
 ) {
     when (screen) {
+        AppScreen.StartupLoading -> LessonLoadingScreen("loading_lesson")
         AppScreen.ChooseLanguage -> LanguageSelectionScreen(onLanguageSelected)
         AppScreen.SignInInvitation -> SignInInvitationScreen(
             onGoogleSignIn = onGoogleSignIn,
@@ -2840,3 +3014,4 @@ private fun LessonLoadingScreen(messageKey: String) {
 }
 
 private val supportedLanguageNames = supportedLanguages.mapTo(mutableSetOf()) { it.first }
+

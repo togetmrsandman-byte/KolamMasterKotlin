@@ -104,4 +104,13 @@ class NotificationPermissionOnboardingTest {
             )
         )
     }
+
+    @Test
+    fun processRecreatedFlowWaitsForRegistryResultWithoutRelaunch() {
+        val recreatedFlow = OnboardingPermissionFlow(waitingForPermissionResult = true)
+
+        assertTrue(recreatedFlow.isWaitingForPermissionResult)
+        assertTrue(recreatedFlow.onPermissionRequestFinished())
+        assertFalse(recreatedFlow.isWaitingForPermissionResult)
+    }
 }
