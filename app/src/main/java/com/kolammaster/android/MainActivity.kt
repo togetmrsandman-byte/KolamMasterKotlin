@@ -80,6 +80,8 @@ import java.net.URL
 import java.security.GeneralSecurityException
 import java.security.MessageDigest
 import javax.net.ssl.HttpsURLConnection
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.withTimeout
 
 private const val PREFERENCES_NAME = "kolam_master_preferences"
 private const val LANGUAGE_KEY = "language"
@@ -431,7 +433,7 @@ class MainActivity : ComponentActivity() {
             ResponsiveScaleProvider {
                 KolamMasterKotlinTheme {
                 LocalizedAppResources(activeLanguage) {
-                    KolamMasterApp(
+                KolamMasterApp(
                     screen = screenState,
                     onScreenChange = { screenState = it },
                     activeLanguage = activeLanguage,
@@ -1497,32 +1499,36 @@ class MainActivity : ComponentActivity() {
         screenState = if (fromCommunity) AppScreen.Loading else AppScreen.LessonDownloading
         lifecycleScope.launch {
             try {
-                val loadedScreen = withContext(Dispatchers.IO) {
-                    val destination = File(
-                        File(cacheDir, "catalogue-lessons"),
-                        packageUrl.toByteArray(Charsets.UTF_8).sha256Hex()
-                    )
-                    val isCachedValid = destination.isDirectory && File(destination, "path.json").isFile
-                    if (!isCachedValid) {
-                        KmpLessonExtractor.extractPackage(
-                            encryptedPackage = downloadLessonPackage(packageUrl),
+                val loadedScreen = withTimeout(LESSON_LOAD_TIMEOUT_MILLIS) {
+                    withContext(Dispatchers.IO) {
+                        val destination = KmpLessonCache(
+                            File(cacheDir, "catalogue-lessons")
+                        ).prepare(
+                            packageUrl = packageUrl,
+                            lessonType = lessonType,
                             sharedSecret = KmpSecret.value(),
-                            destination = destination
+                            downloadPackage = { downloadLessonPackage(packageUrl) }
                         )
-                    }
-                    if (lessonType == "Rangoli") {
-                        AppScreen.RangoliReady(
-                            RangoliLesson.load(destination, lesson.dotInformation),
-                            lesson.toPublishLessonDetails()
-                        )
-                    } else {
-                        AppScreen.SikkuReady(
-                            SikkuLesson.load(destination, lesson.dotInformation),
-                            lesson.toPublishLessonDetails()
-                        )
+                        if (lessonType == "Rangoli") {
+                            AppScreen.RangoliReady(
+                                RangoliLesson.load(destination, lesson.dotInformation),
+                                lesson.toPublishLessonDetails()
+                            )
+                        } else {
+                            AppScreen.SikkuReady(
+                                SikkuLesson.load(destination, lesson.dotInformation),
+                                lesson.toPublishLessonDetails()
+                            )
+                        }
                     }
                 }
                 screenState = loadedScreen
+            } catch (e: TimeoutCancellationException) {
+                Log.w("KmpLesson", "Lesson loading timed out", e)
+                showLessonLoadFailure(
+                    withSelectedAppLanguage().appString("lessons_load_failed"),
+                    fromCommunity
+                )
             } catch (e: IOException) {
                 Log.e("KmpLesson", "Could not read lesson assets", e)
                 showLessonLoadFailure(
@@ -1609,10 +1615,11 @@ class MainActivity : ComponentActivity() {
         const val SIGN_IN_SDK_TIMEOUT_MILLIS = 90_000L
         const val GOOGLE_CHOOSER_TIMEOUT_MILLIS = 180_000L
         const val SCREEN_STATE_KEY = "current_app_screen"
+        const val LESSON_LOAD_TIMEOUT_MILLIS = 60_000L
     }
 }
 
-private fun ByteArray.sha256Hex(): String =
+internal fun ByteArray.sha256Hex(): String =
     MessageDigest.getInstance("SHA-256")
         .digest(this)
         .joinToString("") { byte -> "%02x".format(byte) }
