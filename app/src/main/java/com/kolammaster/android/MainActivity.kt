@@ -2779,7 +2779,11 @@ private fun AppScreenContent(
     onContactDetailRefreshHandled: () -> Unit
 ) {
     when (screen) {
-        AppScreen.StartupLoading -> LessonLoadingScreen("loading_lesson")
+        AppScreen.StartupLoading -> Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(KolamSurface)
+        )
         AppScreen.ChooseLanguage -> LanguageSelectionScreen(onLanguageSelected)
         AppScreen.SignInInvitation -> SignInInvitationScreen(
             onGoogleSignIn = onGoogleSignIn,
